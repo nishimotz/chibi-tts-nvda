@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import threading
+import time
 import unicodedata
 from collections import OrderedDict
 from pathlib import Path
@@ -60,6 +61,10 @@ class _ChibiTtsEngine:
 		self._handle: int | None = handle
 		self.sampleRate: int = int(self._lib.chibi_tts_sample_rate(handle))
 		self.voices: list[str] = self._loadVoices(handle)
+		self.voiceAnchorsHz: list[float] = [
+			float(self._lib.chibi_tts_voice_anchor_hz(handle, i))
+			for i in range(len(self.voices))
+		]
 
 	def _setupSignatures(self) -> None:
 		lib = self._lib
@@ -88,6 +93,9 @@ class _ChibiTtsEngine:
 			ctypes.c_size_t,
 		]
 		lib.chibi_tts_voice_name.restype = ctypes.c_size_t
+
+		lib.chibi_tts_voice_anchor_hz.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+		lib.chibi_tts_voice_anchor_hz.restype = ctypes.c_float
 
 		lib.chibi_tts_synthesize_i16.argtypes = [
 			ctypes.c_void_p,
@@ -230,13 +238,24 @@ class SynthDriver(BaseSynthDriver):
 		self._queue: queue.Queue[tuple[int, list[Any]] | None] = queue.Queue()
 		self._cancelGen = 0
 		self._cancelLock = threading.Lock()
+		self._busySince: float | None = None
+		self._busyPhase = "idle"
 		self._worker = threading.Thread(target=self._workerLoop, name="chibiTtsWorker", daemon=True)
 		self._worker.start()
+		log.info(
+			"chibiTts initialized: sampleRate=%d, voices=%s, anchorsHz=%s",
+			self._engine.sampleRate,
+			self._engine.voices,
+			[round(hz, 1) for hz in self._engine.voiceAnchorsHz],
+		)
 
 	def terminate(self) -> None:
+		log.info("chibiTts terminating (lastPhase=%s)", self._busyPhase)
 		self.cancel()
 		self._queue.put(None)
 		self._worker.join(timeout=2.0)
+		if self._worker.is_alive():
+			log.warning("chibiTtsWorker did not stop within 2s (phase=%s)", self._busyPhase)
 		self._player.close()
 		self._engine.close()
 
@@ -283,6 +302,18 @@ class SynthDriver(BaseSynthDriver):
 		self._player.setVolume(all=self._volume / 100.0)
 
 	def speak(self, speechSequence: list[Any]) -> None:
+		if not self._worker.is_alive():
+			log.error("chibiTtsWorker is not alive (lastPhase=%s); speech dropped", self._busyPhase)
+			return
+		busySince = self._busySince
+		if busySince is not None:
+			elapsed = time.monotonic() - busySince
+			if elapsed > 5.0:
+				log.warning(
+					"chibiTtsWorker has been busy for %.1fs in phase=%s",
+					elapsed,
+					self._busyPhase,
+				)
 		with self._cancelLock:
 			gen = self._cancelGen
 		self._queue.put((gen, list(speechSequence)))
@@ -295,6 +326,7 @@ class SynthDriver(BaseSynthDriver):
 				self._queue.get_nowait()
 		except queue.Empty:
 			pass
+		log.debug("chibiTts cancel (gen=%d, phase=%s)", self._cancelGen, self._busyPhase)
 		self._player.stop()
 
 	def pause(self, switch: bool) -> None:
@@ -320,6 +352,8 @@ class SynthDriver(BaseSynthDriver):
 			volume = self._volume
 
 			try:
+				self._busySince = time.monotonic()
+				self._busyPhase = "sequence"
 				for cmd in sequence:
 					if self._isCancelled(gen):
 						break
@@ -330,6 +364,8 @@ class SynthDriver(BaseSynthDriver):
 						for sentence in _splitSentences(cmd):
 							if self._isCancelled(gen):
 								break
+							self._busyPhase = "synthesize"
+							t0 = time.monotonic()
 							pcm = self._engine.synthesizeI16(
 								sentence,
 								voice=voice,
@@ -337,15 +373,43 @@ class SynthDriver(BaseSynthDriver):
 								pitchShift=shift,
 								pitchRange=prange,
 							)
+							synthMs = (time.monotonic() - t0) * 1000.0
+							if synthMs > 2000.0:
+								log.warning(
+									"chibiTts slow synth: %.0f ms (len=%d, voice=%d, speed=%.2f, pitch=%d, inflection=%d)",
+									synthMs,
+									len(sentence),
+									voice,
+									speed,
+									pitch,
+									inflection,
+								)
+							else:
+								log.debug(
+									"chibiTts synth: %.1f ms (len=%d, pcm=%d B, voice=%d, speed=%.2f, pitch=%d, inflection=%d)",
+									synthMs,
+									len(sentence),
+									len(pcm),
+									voice,
+									speed,
+									pitch,
+									inflection,
+								)
 							if pcm and not self._isCancelled(gen):
+								self._busyPhase = "feed"
+								tFeed = time.monotonic()
 								self._player.setVolume(all=volume / 100.0)
 								self._player.feed(pcm)
+								feedMs = (time.monotonic() - tFeed) * 1000.0
+								if feedMs > 2000.0:
+									log.warning("chibiTts slow WavePlayer.feed: %.0f ms (pcm=%d B)", feedMs, len(pcm))
 					elif isinstance(cmd, IndexCommand):
 						synthIndexReached.notify(synth=self, index=cmd.index)
 					elif isinstance(cmd, BreakCommand):
 						if cmd.time > 0:
 							silenceSamples = int(self._engine.sampleRate * (cmd.time / 1000.0))
 							if silenceSamples > 0:
+								self._busyPhase = "feed-break"
 								self._player.feed(b"\x00\x00" * silenceSamples)
 					elif isinstance(cmd, RateCommand):
 						rate = cmd.newValue(rate)
@@ -355,9 +419,16 @@ class SynthDriver(BaseSynthDriver):
 						volume = cmd.newValue(volume)
 
 				if not self._isCancelled(gen):
+					self._busyPhase = "idle-wait"
+					tIdle = time.monotonic()
 					self._player.idle()
+					idleMs = (time.monotonic() - tIdle) * 1000.0
+					if idleMs > 5000.0:
+						log.warning("chibiTts slow WavePlayer.idle: %.0f ms", idleMs)
 			except Exception:
-				log.error("chibi-tts synthesis failed", exc_info=True)
+				log.error("chibi-tts synthesis failed (phase=%s)", self._busyPhase, exc_info=True)
 			finally:
+				self._busySince = None
+				self._busyPhase = "idle"
 				if not self._isCancelled(gen):
 					synthDoneSpeaking.notify(synth=self)

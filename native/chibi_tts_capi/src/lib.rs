@@ -295,6 +295,33 @@ fn limit_peak(audio: &mut [f32]) {
     }
 }
 
+/// Trim leading and trailing silence below `-45 dB` while keeping short margins
+/// (`10 ms` lead, `25 ms` trail) and applying a `3 ms` linear edge fade to prevent clicks.
+fn trim_silence(audio: &[f32], sample_rate: u32) -> Vec<f32> {
+    const THRESHOLD: f32 = 0.005623413; // 10^(-45/20)
+    let Some(first) = audio.iter().position(|v| v.abs() > THRESHOLD) else {
+        return Vec::new();
+    };
+    let last = audio.iter().rposition(|v| v.abs() > THRESHOLD).unwrap();
+    let lead_pad = (sample_rate as usize * 10) / 1000;
+    let trail_pad = (sample_rate as usize * 25) / 1000;
+    let fade_len = ((sample_rate as usize * 3) / 1000).max(1);
+
+    let start = first.saturating_sub(lead_pad);
+    let end = (last + 1 + trail_pad).min(audio.len());
+    let mut out = audio[start..end].to_vec();
+    let n = out.len();
+    let fade_in = fade_len.min(n);
+    for (i, v) in out[..fade_in].iter_mut().enumerate() {
+        *v *= i as f32 / fade_in as f32;
+    }
+    let fade_out = fade_len.min(n);
+    for i in 0..fade_out {
+        out[n - 1 - i] *= i as f32 / fade_out as f32;
+    }
+    out
+}
+
 struct PreparedUtterance {
     ids: Vec<usize>,
     stress: Vec<usize>,
@@ -309,7 +336,12 @@ pub struct ChibiTtsHandle {
     symbol_ids: HashMap<String, usize>,
     phones: HashSet<String>,
     unk_id: usize,
+    /// Fixed per-voice log(F0 / pitch_reference) anchor calibrated once on load so
+    /// lowering inflection flattens all utterances toward the same voice-specific pitch.
+    voice_anchors: Vec<f32>,
 }
+
+const ANCHOR_CALIBRATION_TEXT: &str = "今日はいい天気ですね。明日の会議は三時からです。";
 
 impl ChibiTtsHandle {
     fn from_layer1(
@@ -397,6 +429,47 @@ impl ChibiTtsHandle {
         }
         Ok(out)
     }
+
+    fn calibrate_voice_anchors(&self) -> Vec<f32> {
+        let n_voices = self.tts.voices();
+        let Ok(utts) = self.text_utterances(ANCHOR_CALIBRATION_TEXT) else {
+            return vec![0.0; n_voices];
+        };
+        if utts.is_empty() {
+            return vec![0.0; n_voices];
+        }
+        (0..n_voices)
+            .map(|voice| {
+                let opts = TtsOptions {
+                    voice,
+                    speed: 1.0,
+                    pitch_shift: 0.0,
+                    pitch_range: 1.0,
+                    seed: 0,
+                };
+                let mut sum = 0.0f64;
+                let mut count = 0usize;
+                for utt in &utts {
+                    if let Ok((_, stages)) =
+                        self.tts.stages(&utt.ids, &utt.stress, &opts, None, None, None)
+                    {
+                        let frames = stages.prosody.len() / 3;
+                        for t in 0..frames {
+                            if stages.prosody[3 * t + 1] > 0.0 {
+                                sum += stages.prosody[3 * t] as f64;
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+                if count > 0 {
+                    (sum / count as f64) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
 }
 
 unsafe fn read_c_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, String> {
@@ -466,14 +539,18 @@ pub unsafe extern "C" fn chibi_tts_create(
         }
         let unk_id = symbol_ids.get(UNK).copied().unwrap_or(0);
 
-        Ok(ChibiTtsHandle {
+        let mut handle = ChibiTtsHandle {
             tts,
             yomi,
             words,
             symbol_ids,
             phones,
             unk_id,
-        })
+            voice_anchors: Vec::new(),
+        };
+        handle.voice_anchors = handle.calibrate_voice_anchors();
+
+        Ok(handle)
     })();
 
     match result {
@@ -509,6 +586,22 @@ pub unsafe extern "C" fn chibi_tts_voice_count(handle: *const ChibiTtsHandle) ->
         return 0;
     }
     unsafe { (*handle).tts.voices() as u32 }
+}
+
+/// Return the calibrated fixed pitch anchor in Hz for `index`, or 0.0 on invalid handle/index.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chibi_tts_voice_anchor_hz(
+    handle: *const ChibiTtsHandle,
+    index: u32,
+) -> f32 {
+    if handle.is_null() {
+        return 0.0;
+    }
+    let h = unsafe { &*handle };
+    let Some(&anchor) = h.voice_anchors.get(index as usize) else {
+        return 0.0;
+    };
+    h.tts.config.pitch_reference * anchor.exp()
 }
 
 /// Write the UTF-8 voice name for `index` into `out_buf` (null-terminated).
@@ -615,15 +708,26 @@ pub unsafe extern "C" fn chibi_tts_synthesize_i16(
         };
         let sample_rate = h.tts.config.sample_rate as u32;
         let clamped_speed = speed.clamp(0.25, 6.0);
+        let pitch_anchor = h.voice_anchors.get(voice as usize).copied();
         let mut audio: Vec<f32> = Vec::new();
         for utt in utterances {
-            let out = h
-                .tts
-                .synthesize::<String>(&utt.ids, &utt.stress, &opts, None, None, Ok)?;
+            let out = h.tts.synthesize_with_anchor::<String>(
+                &utt.ids,
+                &utt.stress,
+                &opts,
+                pitch_anchor,
+                None,
+                None,
+                Ok,
+            )?;
+            let trimmed = trim_silence(&out.audio, sample_rate);
+            if trimmed.is_empty() {
+                continue;
+            }
             if (clamped_speed - 1.0).abs() < 1e-3 {
-                audio.extend_from_slice(&out.audio);
+                audio.extend_from_slice(&trimmed);
             } else {
-                audio.extend_from_slice(&sonic::change_speed(&out.audio, sample_rate, clamped_speed));
+                audio.extend_from_slice(&sonic::change_speed(&trimmed, sample_rate, clamped_speed));
             }
         }
         limit_peak(&mut audio);
@@ -709,5 +813,27 @@ pub unsafe extern "C" fn chibi_tts_free_string(ptr_str: *mut c_char) {
 pub unsafe extern "C" fn chibi_tts_free_i16(ptr_pcm: *mut i16, len: usize) {
     if !ptr_pcm.is_null() && len > 0 {
         unsafe { drop(Vec::from_raw_parts(ptr_pcm, len, len)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_silence_keeps_margins_and_handles_all_silent() {
+        let sr = 24000;
+        let all_zero = vec![0.0f32; 4800];
+        assert!(trim_silence(&all_zero, sr).is_empty());
+
+        let mut buf = vec![0.0f32; 24000]; // 1000 ms
+        for s in &mut buf[4800..9600] {
+            *s = 0.5; // 200 ms..400 ms active
+        }
+        let trimmed = trim_silence(&buf, sr);
+        // Expected: (4800 - 240) .. (9600 + 600) => 4800 + 840 = 5640 samples (235 ms)
+        assert_eq!(trimmed.len(), 5640);
+        assert_eq!(trimmed[0], 0.0);
+        assert_eq!(*trimmed.last().unwrap(), 0.0);
     }
 }

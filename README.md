@@ -8,11 +8,14 @@ Everything runs locally and offline inside a single **~9.4 MiB `.nvda-addon`** (
 
 ## Layout
 
-- `native/chibi_tts_capi/` — Minimal Rust `cdylib` C ABI wrapper exposing `chibi_tts_create`, `chibi_tts_destroy`, `chibi_tts_sample_rate`, `chibi_tts_voice_count`, `chibi_tts_voice_name`, `chibi_tts_add_word`, `chibi_tts_synthesize_i16`, `chibi_tts_debug_phonemes`, `chibi_tts_free_i16`, and `chibi_tts_free_string`.
+- `native/chibi_tts_capi/` — Minimal Rust `cdylib` C ABI wrapper exposing `chibi_tts_create`, `chibi_tts_destroy`, `chibi_tts_sample_rate`, `chibi_tts_voice_count`, `chibi_tts_voice_name`, `chibi_tts_voice_anchor_hz`, `chibi_tts_add_word`, `chibi_tts_synthesize_i16`, `chibi_tts_debug_phonemes`, `chibi_tts_free_i16`, and `chibi_tts_free_string`.
   - Ports `js/frontend.js` (`devoice-v2`, `modelInput`, `finished`, `sentences`, `shorter`) and `js/tts.mjs` (`limitPeak` at `0.99`) from `chibi-runtime`.
+  - Trims leading/trailing silence below `-45 dB` (`10 ms` lead / `25 ms` trail margins, `3 ms` linear edge fades) per utterance before Sonic stretching.
+  - Calibrates a fixed per-voice log-F0 anchor at load time (`yamato`: ~160.2 Hz, `mio`: ~430.1 Hz) so lowering `inflection` flattens all utterances toward the same voice-specific pitch.
   - Includes `src/sonic.rs`, a zero-dependency pure-Rust port of Bill Cox's [Sonic Library](https://github.com/waywardgeek/sonic) (Apache-2.0). Synthesis runs at `speed = 1.0` inside `chibi-tts` so consonants never collapse to 1 frame, then applies pitch-preserving Sonic time stretching for any requested speed (`0.25x–6.0x`).
   - Includes `examples/profile.rs` (`chibi-yomi` vs `chibi-tts` latency breakdown) and `examples/check_speed.rs` (phoneme duration collapse diagnostics).
 - `native/patches/chibi-runtime-x86_64-simd.patch` — Runtime-dispatched, bit-exact x86_64 SIMD patch for `chibi-core` (`SSSE3`/`SSE4.1` `Q4_1` dot product, `SSE2` input rounding & `layer_norm`, `AVX2` `linear` & `gelu`).
+- `native/patches/chibi-runtime-pitch-anchor.patch` — Adds `Model::synthesize_with_anchor` to `crates/tts/src/model.rs` for fixed per-voice `pitch_range` anchoring.
 - `addon/manifest.ini` — NVDA add-on manifest (`minimumNVDAVersion = 2025.1`, `lastTestedNVDAVersion = 2026.3`).
 - `addon/synthDrivers/chibiTts.py` — NVDA `SynthDriver` using `ctypes`, `nvwave.WavePlayer`, background worker thread, generation-counter `cancel()`, and `IndexCommand` / `BreakCommand` / `RateCommand` / `PitchCommand` / `VolumeCommand`.
 - `addon/synthDrivers/chibiTtsLib/` — Build output directory for `chibi_tts_capi.dll` and `models/` (gitignored).
@@ -33,8 +36,9 @@ Everything runs locally and offline inside a single **~9.4 MiB `.nvda-addon`** (
 git clone --recurse-submodules <repo-url>
 cd chibi-tts-nvda
 
-# 1. Apply the bit-exact x86_64 SIMD patch to vendor/chibi-runtime
+# 1. Apply the patches to vendor/chibi-runtime
 git -C vendor\chibi-runtime apply ..\..\native\patches\chibi-runtime-x86_64-simd.patch
+git -C vendor\chibi-runtime apply ..\..\native\patches\chibi-runtime-pitch-anchor.patch
 
 # 2. Build the native C ABI DLL
 cargo build --release --manifest-path native\chibi_tts_capi\Cargo.toml

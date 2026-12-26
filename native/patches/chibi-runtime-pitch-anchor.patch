@@ -1,0 +1,60 @@
+diff --git a/crates/tts/src/model.rs b/crates/tts/src/model.rs
+index 3a840bb..71c2420 100644
+--- a/crates/tts/src/model.rs
++++ b/crates/tts/src/model.rs
+@@ -260,7 +260,16 @@ impl<'a> Model<'a> {
+     /// noise, for comparing with PyTorch.
+     pub fn synthesize<E: From<String>>(&self, ids: &[usize], stress: &[usize], o: &Options, noise: Option<&[f32]>, phase_white: Option<&[f32]>,
+                                        timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>) -> Result<Output, E> {
+-        self.run(ids, stress, o, noise, phase_white, timing, None)
++        self.run(ids, stress, o, noise, phase_white, timing, None, None)
++    }
++
++    /// `synthesize` with an optional fixed log(F0 / pitch_reference) anchor for `pitch_range` scaling
++    /// instead of each utterance's own voiced mean.
++    #[allow(clippy::too_many_arguments)]
++    pub fn synthesize_with_anchor<E: From<String>>(&self, ids: &[usize], stress: &[usize], o: &Options, pitch_anchor: Option<f32>,
++                                                   noise: Option<&[f32]>, phase_white: Option<&[f32]>,
++                                                   timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>) -> Result<Output, E> {
++        self.run(ids, stress, o, noise, phase_white, timing, None, pitch_anchor)
+     }
+ 
+     /// `synthesize` with its stages. Given `durations`, the frames take them in place of the predicted ones, so that the
+@@ -269,7 +278,7 @@ impl<'a> Model<'a> {
+                   durations: Option<&[usize]>) -> Result<(Output, Stages), String> {
+         let mut stages = Stages::default();
+         let timing = |predicted| Ok::<_, String>(durations.map_or(predicted, <[usize]>::to_vec));
+-        let out = self.run(ids, stress, o, noise, phase_white, timing, Some(&mut stages))?;
++        let out = self.run(ids, stress, o, noise, phase_white, timing, Some(&mut stages), None)?;
+         Ok((out, stages))
+     }
+ 
+@@ -278,7 +287,8 @@ impl<'a> Model<'a> {
+     #[allow(clippy::too_many_arguments)]
+     #[inline(always)]
+     fn run<E: From<String>>(&self, ids: &[usize], stress: &[usize], o: &Options, noise: Option<&[f32]>, phase_white: Option<&[f32]>,
+-                            timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>, record: Option<&mut Stages>) -> Result<Output, E> {
++                            timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>, record: Option<&mut Stages>,
++                            pitch_anchor: Option<f32>) -> Result<Output, E> {
+         let c = &self.config;
+         let (n, channels) = (ids.len(), c.channels);
+         if n == 0 || n > c.max_tokens || stress.len() != n || o.voice >= self.voices() {
+@@ -337,10 +347,15 @@ impl<'a> Model<'a> {
+             }
+         }
+         if o.pitch_range != 1.0 {
+-            let voiced: Vec<usize> = (0..frames).filter(|&t| prosody[3 * t + 1] > 0.0).collect();
+-            let mean = voiced.iter().map(|&t| prosody[3 * t]).sum::<f32>() / voiced.len().max(1) as f32;
++            let anchor = match pitch_anchor {
++                Some(a) if a.is_finite() => a,
++                _ => {
++                    let voiced: Vec<usize> = (0..frames).filter(|&t| prosody[3 * t + 1] > 0.0).collect();
++                    voiced.iter().map(|&t| prosody[3 * t]).sum::<f32>() / voiced.len().max(1) as f32
++                }
++            };
+             for t in 0..frames {
+-                prosody[3 * t] = mean + (prosody[3 * t] - mean) * o.pitch_range;
++                prosody[3 * t] = anchor + (prosody[3 * t] - anchor) * o.pitch_range;
+             }
+         }
+         let told: Vec<f32> = (0..frames).flat_map(|t| [prosody[3 * t].clamp(-2.0, 1.8), if prosody[3 * t + 1] > 0.0 { 1.0 } else { 0.0 },
