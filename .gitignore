@@ -1,0 +1,10 @@
+target/
+dist/
+*.nvda-addon
+__pycache__/
+*.pyc
+*.dll
+*.gguf
+words.tsv
+models/
+.venv/

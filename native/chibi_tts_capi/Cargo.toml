@@ -1,0 +1,19 @@
+[package]
+name = "chibi_tts_capi"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+name = "chibi_tts_capi"
+crate-type = ["cdylib"]
+
+[dependencies]
+chibi-core = { path = "../../vendor/chibi-runtime/crates/core" }
+chibi-tts = { path = "../../vendor/chibi-runtime/crates/tts" }
+chibi-yomi = { path = "../../vendor/chibi-runtime/crates/yomi" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
