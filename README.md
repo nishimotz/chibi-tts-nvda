@@ -10,6 +10,8 @@ Everything runs locally and offline inside a single **~9.4 MiB `.nvda-addon`** (
 
 - `native/chibi_tts_capi/` — Minimal Rust `cdylib` C ABI wrapper exposing `chibi_tts_create`, `chibi_tts_destroy`, `chibi_tts_sample_rate`, `chibi_tts_voice_count`, `chibi_tts_voice_name`, `chibi_tts_add_word`, `chibi_tts_synthesize_i16`, `chibi_tts_debug_phonemes`, `chibi_tts_free_i16`, and `chibi_tts_free_string`.
   - Ports `js/frontend.js` (`devoice-v2`, `modelInput`, `finished`, `sentences`, `shorter`) and `js/tts.mjs` (`limitPeak` at `0.99`) from `chibi-runtime`.
+  - Includes `examples/profile.rs` for `chibi-yomi` vs `chibi-tts` latency breakdown.
+- `native/patches/chibi-runtime-x86_64-simd.patch` — Runtime-dispatched, bit-exact x86_64 SIMD patch for `chibi-core` (`SSSE3`/`SSE4.1` `Q4_1` dot product, `SSE2` input rounding & `layer_norm`, `AVX2` `linear` & `gelu`).
 - `addon/manifest.ini` — NVDA add-on manifest (`minimumNVDAVersion = 2025.1`, `lastTestedNVDAVersion = 2026.3`).
 - `addon/synthDrivers/chibiTts.py` — NVDA `SynthDriver` using `ctypes`, `nvwave.WavePlayer`, background worker thread, generation-counter `cancel()`, and `IndexCommand` / `BreakCommand` / `RateCommand` / `PitchCommand` / `VolumeCommand`.
 - `addon/synthDrivers/chibiTtsLib/` — Build output directory for `chibi_tts_capi.dll` and `models/` (gitignored).
@@ -30,17 +32,20 @@ Everything runs locally and offline inside a single **~9.4 MiB `.nvda-addon`** (
 git clone --recurse-submodules <repo-url>
 cd chibi-tts-nvda
 
-# 1. Build the native C ABI DLL
+# 1. Apply the bit-exact x86_64 SIMD patch to vendor/chibi-runtime
+git -C vendor\chibi-runtime apply ..\..\native\patches\chibi-runtime-x86_64-simd.patch
+
+# 2. Build the native C ABI DLL
 cargo build --release --manifest-path native\chibi_tts_capi\Cargo.toml
 Copy-Item native\chibi_tts_capi\target\release\chibi_tts_capi.dll addon\synthDrivers\chibiTtsLib\
 
-# 2. Download and SHA-256-verify models (default: int4, ~10 MB)
+# 3. Download and SHA-256-verify models (default: int4, ~10 MB)
 python download_models.py
 
-# 3. (Optional) Run latency benchmark and emit WAV samples under dist\bench\
+# 4. (Optional) Run latency benchmark and emit WAV samples under dist\bench\
 python bench_synth.py
 
-# 4. Package the add-on into dist\chibiTts-0.1.0-dev.nvda-addon
+# 5. Package the add-on into dist\chibiTts-0.1.0-dev.nvda-addon
 python build_addon.py
 ```
 
@@ -62,15 +67,16 @@ Model initialization takes ~36–43 ms (24 kHz output, voices: `yamato`, `mio`).
 
 ## Known Limitations
 
-- **Latency on Windows x86_64**: `chibi-runtime`'s SIMD kernels in `crates/core` currently target `wasm32` only. Native Windows x86_64 runs the scalar fallback (~1.2×–3.8× real time on initial benchmarks; roughly 0.2–1.3 s per short utterance), whereas WebAssembly SIMD runs 47×–103× real time on Apple M5 Chrome.
+- **Latency on Windows x86_64**: Upstream `chibi-runtime` currently optimizes `crates/core` for `wasm32` only. With `native/patches/chibi-runtime-x86_64-simd.patch` applied, bit-exact (`max_diff=0`, `SNR=inf dB`) synthesis on AMD Ryzen 7 PRO 3700U improves from ~1.2×–3.8× RT (scalar) to **~8×–16× RT** (~36–86 ms for short phrases, ~248–333 ms for 3-sentence `x2.5` speech). Further speedup (e.g. AVX2 `Q4` tuning or multithreading) is still possible.
 - **Screen-reader reading behavior**: Single-character announcements (`CharacterModeCommand`), symbols/punctuation, URLs, and integration with `nvdajp` dictionaries are not yet tuned or verified.
 - **Architecture**: Currently targets x64 Windows only (`addon/synthDrivers/chibiTtsLib/chibi_tts_capi.dll`).
 - **Model maturity**: `chibi-tts`, `chibi-yomi`, and `chibi-runtime` are newly released (December 2026); model formats and APIs may change.
 
 ## Roadmap
 
-- [ ] Profile `chibi-yomi` vs `chibi-tts` time breakdown on Windows x86_64
-- [ ] Add x86_64 SIMD (SSE/AVX2/FMA) kernels in `chibi-core` for snappy screen-reader latency
+- [x] Profile `chibi-yomi` vs `chibi-tts` time breakdown on Windows x86_64
+- [x] Add bit-exact runtime-dispatched x86_64 SIMD patch (`native/patches/chibi-runtime-x86_64-simd.patch`)
+- [ ] Upstream x86_64 SIMD support to `simulacra-inc/chibi-runtime`
 - [ ] Improve single-character, symbol, and English mixed-text handling
 - [ ] Evaluate optional `libkuraji` (OpenJTalk/MeCab) frontend feeding `layer1`
 - [ ] Add GitHub Actions workflow for reproducible `.nvda-addon` builds

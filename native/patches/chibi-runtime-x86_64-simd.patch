@@ -1,0 +1,471 @@
+diff --git a/crates/core/src/fastmath.rs b/crates/core/src/fastmath.rs
+index f4ff988..a74bd23 100644
+--- a/crates/core/src/fastmath.rs
++++ b/crates/core/src/fastmath.rs
+@@ -48,6 +48,45 @@ pub fn erf4(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+     v128_bitselect(f32x4_neg(y), y, f32x4_lt(x, f32x4_splat(0.0)))
+ }
+ 
++/// `exp` of eight values on x86_64 AVX2, with the same operations in the same order.
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++#[inline]
++pub unsafe fn exp8_avx2(x: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
++    use core::arch::x86_64::*;
++    let x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.0)), _mm256_set1_ps(88.0));
++    let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E)));
++    let r = _mm256_sub_ps(
++        _mm256_sub_ps(x, _mm256_mul_ps(n, _mm256_set1_ps(0.693_145_75))),
++        _mm256_mul_ps(n, _mm256_set1_ps(1.428_606_8e-6)),
++    );
++    let mut p = _mm256_set1_ps(0.001_391_7);
++    for c in [0.008_333_45, 0.041_666_42, 0.166_666_67, 0.5, 1.0, 1.0] {
++        p = _mm256_add_ps(_mm256_set1_ps(c), _mm256_mul_ps(r, p));
++    }
++    let scale = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(n), _mm256_set1_epi32(127)), 23));
++    _mm256_mul_ps(p, scale)
++}
++
++/// `erf` of eight values on x86_64 AVX2, with the same operations in the same order.
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++#[inline]
++pub unsafe fn erf8_avx2(x: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
++    use core::arch::x86_64::*;
++    let sign_mask = _mm256_set1_ps(-0.0);
++    let a = _mm256_andnot_ps(sign_mask, x);
++    let t = _mm256_div_ps(_mm256_set1_ps(1.0), _mm256_add_ps(_mm256_set1_ps(1.0), _mm256_mul_ps(_mm256_set1_ps(0.327_591_1), a)));
++    let mut p = _mm256_set1_ps(1.061_405_4);
++    for c in [-1.453_152_1, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
++        p = _mm256_add_ps(_mm256_set1_ps(c), _mm256_mul_ps(t, p));
++    }
++    let neg_a2 = _mm256_mul_ps(_mm256_xor_ps(a, sign_mask), a);
++    let y = _mm256_sub_ps(_mm256_set1_ps(1.0), _mm256_mul_ps(_mm256_mul_ps(t, p), unsafe { exp8_avx2(neg_a2) }));
++    let neg_y = _mm256_xor_ps(y, sign_mask);
++    _mm256_blendv_ps(y, neg_y, _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_setzero_ps()))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/core/src/integer.rs b/crates/core/src/integer.rs
+index c2322ae..17bc023 100644
+--- a/crates/core/src/integer.rs
++++ b/crates/core/src/integer.rs
+@@ -54,6 +54,8 @@ impl Q4<'_> {
+         assert!(x.len() >= rows * self.inputs);
+         let x = Rounded::of(x, rows, self.inputs);
+         let mut y = vec![0f32; rows * self.outputs];
++        #[cfg(target_arch = "x86_64")]
++        let has_ssse3 = std::arch::is_x86_feature_detected!("ssse3") && std::arch::is_x86_feature_detected!("sse4.1");
+         let quads = rows.div_ceil(4);
+         let mut q = 0;
+         while q < quads {
+@@ -66,11 +68,37 @@ impl Q4<'_> {
+                 for i in 1..QUADS {
+                     sums[i] = sums[0];
+                 }
++                #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+                 match n {
+                     3 => self.tile::<3>(&x, q, g, &mut sums),
+                     2 => self.tile::<2>(&x, q, g, &mut sums),
+                     _ => self.tile::<1>(&x, q, g, &mut sums),
+                 }
++                #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
++                {
++                    #[cfg(target_arch = "x86_64")]
++                    if has_ssse3 {
++                        unsafe {
++                            match n {
++                                3 => self.tile_ssse3::<3>(&x, q, g, &mut sums),
++                                2 => self.tile_ssse3::<2>(&x, q, g, &mut sums),
++                                _ => self.tile_ssse3::<1>(&x, q, g, &mut sums),
++                            }
++                        }
++                    } else {
++                        match n {
++                            3 => self.tile_scalar::<3>(&x, q, g, &mut sums),
++                            2 => self.tile_scalar::<2>(&x, q, g, &mut sums),
++                            _ => self.tile_scalar::<1>(&x, q, g, &mut sums),
++                        }
++                    }
++                    #[cfg(not(target_arch = "x86_64"))]
++                    match n {
++                        3 => self.tile_scalar::<3>(&x, q, g, &mut sums),
++                        2 => self.tile_scalar::<2>(&x, q, g, &mut sums),
++                        _ => self.tile_scalar::<1>(&x, q, g, &mut sums),
++                    }
++                }
+                 for (i, sum) in sums[..n].iter().enumerate() {
+                     for l in 0..(rows - 4 * (q + i)).min(4) {
+                         for k in 0..(self.outputs - 4 * g).min(4) {
+@@ -93,9 +121,8 @@ impl Q4<'_> {
+         })
+     }
+ 
+-    /// sums[i][k][l] += output 4g + k of row 4(q + i) + l, for the N quads of rows from q.
+     #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
+-    fn tile<const N: usize>(&self, x: &Rounded, q: usize, g: usize, sums: &mut [[[f32; 4]; 4]; QUADS]) {
++    fn tile_scalar<const N: usize>(&self, x: &Rounded, q: usize, g: usize, sums: &mut [[[f32; 4]; 4]; QUADS]) {
+         let w = self.outputs_of(g);
+         for (i, sums) in sums[..N].iter_mut().enumerate() {
+             for b in 0..self.blocks {
+@@ -123,6 +150,93 @@ impl Q4<'_> {
+         }
+     }
+ 
++    /// Pure 128-bit SSSE3/SSE4.1 Q4_1 tile (zero lane-cross ops).
++    /// Accumulates all 8 groups (32 inputs) in i16: max |sum| = 8 * 2 * 15 * 127 = 30,480 < i16::MAX (32,767).
++    /// Bit-for-bit identical to `tile_scalar`.
++    #[cfg(target_arch = "x86_64")]
++    #[target_feature(enable = "ssse3,sse4.1")]
++    unsafe fn tile_ssse3<const N: usize>(&self, x: &Rounded, q: usize, g: usize, sums: &mut [[[f32; 4]; 4]; QUADS]) {
++        use core::arch::x86_64::*;
++        let w = self.outputs_of(g);
++        let groups = self.inputs / 4;
++        let xp: [*const i8; N] = std::array::from_fn(|i| unsafe { x.values.as_ptr().add((q + i) * groups * 16) });
++        let wp: [*const u8; 4] = std::array::from_fn(|k| w[k].as_ptr());
++        let nibble = _mm_set1_epi8(0x0f);
++        let ones = _mm_set1_epi16(1);
++
++        let mut acc: [[__m128; 4]; N] = std::array::from_fn(|i| {
++            std::array::from_fn(|k| unsafe { _mm_loadu_ps(sums[i][k].as_ptr()) })
++        });
++
++        for b in 0..self.blocks {
++            let mut p16 = [[_mm_setzero_si128(); 4]; N];
++            let raw: [__m128i; 4] = std::array::from_fn(|k| unsafe {
++                _mm_loadu_si128(wp[k].add(b * Q4_BYTES + 4).cast())
++            });
++
++            // Low nibbles (h = 8*b + 0..4)
++            let lo: [__m128i; 4] = std::array::from_fn(|k| _mm_and_si128(raw[k], nibble));
++            for t in 0..4 {
++                let h = 8 * b + t;
++                let a: [__m128i; N] = std::array::from_fn(|i| unsafe {
++                    _mm_loadu_si128(xp[i].add(16 * h).cast())
++                });
++                for k in 0..4 {
++                    let wb = match t {
++                        0 => _mm_shuffle_epi32(lo[k], 0x00),
++                        1 => _mm_shuffle_epi32(lo[k], 0x55),
++                        2 => _mm_shuffle_epi32(lo[k], 0xAA),
++                        _ => _mm_shuffle_epi32(lo[k], 0xFF),
++                    };
++                    for i in 0..N {
++                        p16[i][k] = _mm_add_epi16(p16[i][k], _mm_maddubs_epi16(wb, a[i]));
++                    }
++                }
++            }
++
++            // High nibbles (h = 8*b + 4..8)
++            let hi: [__m128i; 4] = std::array::from_fn(|k| _mm_and_si128(_mm_srli_epi16(raw[k], 4), nibble));
++            for t in 0..4 {
++                let h = 8 * b + 4 + t;
++                let a: [__m128i; N] = std::array::from_fn(|i| unsafe {
++                    _mm_loadu_si128(xp[i].add(16 * h).cast())
++                });
++                for k in 0..4 {
++                    let wb = match t {
++                        0 => _mm_shuffle_epi32(hi[k], 0x00),
++                        1 => _mm_shuffle_epi32(hi[k], 0x55),
++                        2 => _mm_shuffle_epi32(hi[k], 0xAA),
++                        _ => _mm_shuffle_epi32(hi[k], 0xFF),
++                    };
++                    for i in 0..N {
++                        p16[i][k] = _mm_add_epi16(p16[i][k], _mm_maddubs_epi16(wb, a[i]));
++                    }
++                }
++            }
++
++            for k in 0..4 {
++                let boff = b * Q4_BYTES;
++                let scale = _mm_set1_ps(crate::weights::half_at(w[k], boff));
++                let minimum = _mm_set1_ps(crate::weights::half_at(w[k], boff + 2));
++                for i in 0..N {
++                    let s = ((q + i) * self.blocks + b) * 4;
++                    let xs = unsafe { _mm_loadu_ps(x.scale.as_ptr().add(s)) };
++                    let xsum = unsafe { _mm_loadu_ps(x.sum.as_ptr().add(s)) };
++                    let p32 = _mm_madd_epi16(p16[i][k], ones);
++                    let term1 = _mm_mul_ps(_mm_mul_ps(xs, scale), _mm_cvtepi32_ps(p32));
++                    let term2 = _mm_mul_ps(minimum, xsum);
++                    acc[i][k] = _mm_add_ps(_mm_add_ps(acc[i][k], term1), term2);
++                }
++            }
++        }
++
++        for i in 0..N {
++            for k in 0..4 {
++                unsafe { _mm_storeu_ps(sums[i][k].as_mut_ptr(), acc[i][k]) };
++            }
++        }
++    }
++
+     #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+     fn tile<const N: usize>(&self, x: &Rounded, q: usize, g: usize, sums: &mut [[[f32; 4]; 4]; QUADS]) {
+         use core::arch::wasm32::*;
+@@ -227,6 +341,10 @@ impl Rounded {
+ /// lanes of eight values each (lane j takes values j, j + 4, ...) and then (lane 0 + lane 1) + (lane 2 + lane 3).
+ #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+ fn round(block: &[f32; BLOCK], out: &mut [i8], at: impl Fn(usize) -> usize) -> (f32, f32) {
++    #[cfg(target_arch = "x86_64")]
++    if std::arch::is_x86_feature_detected!("sse2") {
++        return unsafe { round_sse2(block, out, at) };
++    }
+     let largest = block.iter().fold(0f32, |m, v| m.max(v.abs()));
+     let inverse = if largest > 0.0 { 127.0 / largest } else { 0.0 };
+     for h in 0..8 {
+@@ -244,6 +362,40 @@ fn round(block: &[f32; BLOCK], out: &mut [i8], at: impl Fn(usize) -> usize) -> (
+     (largest / 127.0, (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+ }
+ 
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "sse2")]
++unsafe fn round_sse2(block: &[f32; BLOCK], out: &mut [i8], at: impl Fn(usize) -> usize) -> (f32, f32) {
++    use core::arch::x86_64::*;
++    let abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff));
++    let v: [__m128; 8] = std::array::from_fn(|h| unsafe { _mm_loadu_ps(block.as_ptr().add(4 * h)) });
++    let mut most = _mm_and_ps(v[0], abs_mask);
++    let mut lanes = v[0];
++    for vh in &v[1..] {
++        most = _mm_max_ps(most, _mm_and_ps(*vh, abs_mask));
++        lanes = _mm_add_ps(lanes, *vh);
++    }
++    let mut m4 = [0f32; 4];
++    unsafe { _mm_storeu_ps(m4.as_mut_ptr(), most) };
++    let largest = m4[0].max(m4[1]).max(m4[2].max(m4[3]));
++    let inverse = _mm_set1_ps(if largest > 0.0 { 127.0 / largest } else { 0.0 });
++    // _mm_cvtps_epi32 uses round-to-nearest-even (matches round_ties_even).
++    let q: [__m128i; 8] = std::array::from_fn(|h| _mm_cvtps_epi32(_mm_mul_ps(v[h], inverse)));
++    let low = _mm_packs_epi16(_mm_packs_epi32(q[0], q[1]), _mm_packs_epi32(q[2], q[3]));
++    let high = _mm_packs_epi16(_mm_packs_epi32(q[4], q[5]), _mm_packs_epi32(q[6], q[7]));
++    let mut buf = [0i32; 8];
++    unsafe {
++        _mm_storeu_si128(buf.as_mut_ptr().cast(), low);
++        _mm_storeu_si128(buf.as_mut_ptr().add(4).cast(), high);
++        let p = out.as_mut_ptr();
++        for (h, &word) in buf.iter().enumerate() {
++            (p.add(at(h)) as *mut i32).write_unaligned(word);
++        }
++    }
++    let mut s4 = [0f32; 4];
++    unsafe { _mm_storeu_ps(s4.as_mut_ptr(), lanes) };
++    (largest / 127.0, (s4[0] + s4[1]) + (s4[2] + s4[3]))
++}
++
+ #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+ fn round(block: &[f32; BLOCK], out: &mut [i8], at: impl Fn(usize) -> usize) -> (f32, f32) {
+     use core::arch::wasm32::*;
+diff --git a/crates/core/src/linear.rs b/crates/core/src/linear.rs
+index 57ee275..b0ac7c7 100644
+--- a/crates/core/src/linear.rs
++++ b/crates/core/src/linear.rs
+@@ -45,11 +45,72 @@ unsafe fn block(x: &[f32], xs: usize, w: &[f32], stride: usize, column: usize, r
+     }
+ }
+ 
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2,fma")]
++#[allow(clippy::too_many_arguments)]
++unsafe fn block_avx2_fma(x: &[f32], xs: usize, w: &[f32], stride: usize, column: usize, r: usize, o: usize, inputs: usize,
++                         outputs: usize, y: &mut [f32]) {
++    use core::arch::x86_64::*;
++    unsafe {
++        let yp = y.as_mut_ptr();
++        let mut acc = [[_mm256_setzero_ps(); 2]; ROWS];
++        for (a, row) in acc.iter_mut().enumerate() {
++            let p = yp.add((r + a) * outputs + o);
++            row[0] = _mm256_loadu_ps(p);
++            row[1] = _mm256_loadu_ps(p.add(8));
++        }
++        let (xp, wp) = (x.as_ptr(), w.as_ptr());
++        for i in 0..inputs {
++            let at = wp.add(i * stride + column);
++            let w0 = _mm256_loadu_ps(at);
++            let w1 = _mm256_loadu_ps(at.add(8));
++            for (a, row) in acc.iter_mut().enumerate() {
++                let xv = _mm256_set1_ps(*xp.add((r + a) * xs + i));
++                row[0] = _mm256_add_ps(row[0], _mm256_mul_ps(xv, w0));
++                row[1] = _mm256_add_ps(row[1], _mm256_mul_ps(xv, w1));
++            }
++        }
++        for (a, row) in acc.iter().enumerate() {
++            let p = yp.add((r + a) * outputs + o);
++            _mm256_storeu_ps(p, row[0]);
++            _mm256_storeu_ps(p.add(8), row[1]);
++        }
++    }
++}
++
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2,fma")]
++#[allow(clippy::too_many_arguments)]
++unsafe fn block_tail_avx2_fma(x: &[f32], xs: usize, w: &[f32], stride: usize, column: usize, r: usize, block: usize, o: usize,
++                              inputs: usize, outputs: usize, y: &mut [f32]) {
++    use core::arch::x86_64::*;
++    unsafe {
++        let yp = y.as_mut_ptr();
++        let (xp, wp) = (x.as_ptr(), w.as_ptr());
++        for a in 0..block {
++            let p = yp.add((r + a) * outputs + o);
++            let mut y0 = _mm256_loadu_ps(p);
++            let mut y1 = _mm256_loadu_ps(p.add(8));
++            let xr = xp.add((r + a) * xs);
++            for i in 0..inputs {
++                let at = wp.add(i * stride + column);
++                let xv = _mm256_set1_ps(*xr.add(i));
++                y0 = _mm256_add_ps(y0, _mm256_mul_ps(xv, _mm256_loadu_ps(at)));
++                y1 = _mm256_add_ps(y1, _mm256_mul_ps(xv, _mm256_loadu_ps(at.add(8))));
++            }
++            _mm256_storeu_ps(p, y0);
++            _mm256_storeu_ps(p.add(8), y1);
++        }
++    }
++}
++
+ /// y[rows, o..o + width] += x[rows, inputs] · w, where row r of x starts at `x[r * xs]` and the weight of input i for output
+ /// o + j is `w[i * stride + column + j]`.
+ #[allow(clippy::too_many_arguments)]
+ fn columns(x: &[f32], xs: usize, w: &[f32], stride: usize, column: usize, rows: usize, inputs: usize, outputs: usize, o: usize,
+            width: usize, y: &mut [f32]) {
++    #[cfg(target_arch = "x86_64")]
++    let has_avx2_fma = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+     let mut r = 0;
+     while r < rows {
+         let block = (rows - r).min(ROWS);
+@@ -60,6 +121,17 @@ fn columns(x: &[f32], xs: usize, w: &[f32], stride: usize, column: usize, rows:
+             r += ROWS;
+             continue;
+         }
++        #[cfg(target_arch = "x86_64")]
++        if has_avx2_fma && width == COLUMNS && inputs > 0 {
++            assert!(w.len() >= (inputs - 1) * stride + column + COLUMNS);
++            if block == ROWS {
++                unsafe { block_avx2_fma(x, xs, w, stride, column, r, o, inputs, outputs, y) };
++            } else {
++                unsafe { block_tail_avx2_fma(x, xs, w, stride, column, r, block, o, inputs, outputs, y) };
++            }
++            r += ROWS;
++            continue;
++        }
+         if block == ROWS && width == COLUMNS {
+             let xr: [&[f32]; ROWS] = std::array::from_fn(|a| &x[(r + a) * xs..(r + a) * xs + inputs]);
+             let mut sums = [[0f32; COLUMNS]; ROWS];
+diff --git a/crates/core/src/ops.rs b/crates/core/src/ops.rs
+index 75e3008..cce47c0 100644
+--- a/crates/core/src/ops.rs
++++ b/crates/core/src/ops.rs
+@@ -13,6 +13,16 @@ pub fn layer_norm(x: &mut [f32], weight: &[f32], bias: &[f32]) {
+     } else {
+         x
+     };
++    #[cfg(target_arch = "x86_64")]
++    let x = if width.is_multiple_of(4) && std::arch::is_x86_feature_detected!("sse2") {
++        let mut quads = x.chunks_exact_mut(4 * width);
++        for rows in &mut quads {
++            unsafe { layer_norm4_sse2(rows, weight, bias) };
++        }
++        quads.into_remainder()
++    } else {
++        x
++    };
+     for row in x.chunks_exact_mut(width) {
+         let mean = row.iter().sum::<f32>() / width as f32;
+         let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / width as f32;
+@@ -23,6 +33,59 @@ pub fn layer_norm(x: &mut [f32], weight: &[f32], bias: &[f32]) {
+     }
+ }
+ 
++/// Bit-exact SSE2 `layer_norm` of four rows at a time, matching scalar reduction order.
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "sse2")]
++unsafe fn layer_norm4_sse2(rows: &mut [f32], weight: &[f32], bias: &[f32]) {
++    use core::arch::x86_64::*;
++    let width = weight.len();
++    debug_assert!(rows.len() == 4 * width && bias.len() == width);
++    let p = rows.as_mut_ptr();
++    let columns = |i: usize| -> [__m128; 4] {
++        unsafe {
++            let mut r0 = _mm_loadu_ps(p.add(i));
++            let mut r1 = _mm_loadu_ps(p.add(width + i));
++            let mut r2 = _mm_loadu_ps(p.add(2 * width + i));
++            let mut r3 = _mm_loadu_ps(p.add(3 * width + i));
++            _MM_TRANSPOSE4_PS(&mut r0, &mut r1, &mut r2, &mut r3);
++            [r0, r1, r2, r3]
++        }
++    };
++    let n = _mm_set1_ps(width as f32);
++    let mut sum = _mm_set1_ps(-0.0);
++    for i in (0..width).step_by(4) {
++        for c in columns(i) {
++            sum = _mm_add_ps(sum, c);
++        }
++    }
++    let mean = _mm_div_ps(sum, n);
++    let mut squares = _mm_set1_ps(-0.0);
++    for i in (0..width).step_by(4) {
++        for c in columns(i) {
++            let d = _mm_sub_ps(c, mean);
++            squares = _mm_add_ps(squares, _mm_mul_ps(d, d));
++        }
++    }
++    let scale = _mm_div_ps(_mm_set1_ps(1.0), _mm_sqrt_ps(_mm_add_ps(_mm_div_ps(squares, n), _mm_set1_ps(1e-5))));
++    let mut means = [0f32; 4];
++    let mut scales = [0f32; 4];
++    unsafe {
++        _mm_storeu_ps(means.as_mut_ptr(), mean);
++        _mm_storeu_ps(scales.as_mut_ptr(), scale);
++    }
++    for l in 0..4 {
++        let m = _mm_set1_ps(means[l]);
++        let s = _mm_set1_ps(scales[l]);
++        for i in (0..width).step_by(4) {
++            unsafe {
++                let at = p.add(l * width + i);
++                let v = _mm_mul_ps(_mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(at), m), s), _mm_loadu_ps(weight.as_ptr().add(i)));
++                _mm_storeu_ps(at, _mm_add_ps(v, _mm_loadu_ps(bias.as_ptr().add(i))));
++            }
++        }
++    }
++}
++
+ /// `layer_norm` of four rows, one in each lane while the means and variances are added, so that each row adds its
+ /// values in the same order as the scalar loop does (Rust's float sum starts at -0.0).
+ #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+@@ -90,11 +153,36 @@ pub fn gelu(x: &mut [f32]) {
+         }
+         lanes.into_remainder()
+     };
++    #[cfg(target_arch = "x86_64")]
++    let x = if std::arch::is_x86_feature_detected!("avx2") {
++        unsafe { gelu_avx2(x) }
++    } else {
++        x
++    };
+     for v in x {
+         *v = 0.5 * *v * (1.0 + fastmath::erf(*v * std::f32::consts::FRAC_1_SQRT_2));
+     }
+ }
+ 
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++unsafe fn gelu_avx2(x: &mut [f32]) -> &mut [f32] {
++    use core::arch::x86_64::*;
++    let half = _mm256_set1_ps(0.5);
++    let one = _mm256_set1_ps(1.0);
++    let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
++    let mut chunks = x.chunks_exact_mut(8);
++    for c in &mut chunks {
++        unsafe {
++            let v = _mm256_loadu_ps(c.as_ptr());
++            let e = fastmath::erf8_avx2(_mm256_mul_ps(v, inv_sqrt2));
++            let res = _mm256_mul_ps(_mm256_mul_ps(half, v), _mm256_add_ps(one, e));
++            _mm256_storeu_ps(c.as_mut_ptr(), res);
++        }
++    }
++    chunks.into_remainder()
++}
++
+ pub fn silu(x: &mut [f32]) {
+     for v in x {
+         *v /= 1.0 + fastmath::exp(-*v);
