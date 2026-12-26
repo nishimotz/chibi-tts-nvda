@@ -38,6 +38,8 @@ _YOMI_GGUF = _MODEL_DIR / "chibi-yomi-int4.gguf"
 _WORDS_TSV = _MODEL_DIR / "words.tsv"
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？\n])")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[、，,；;：:])")
+_MAX_CHUNK_CHARS = 70
 _ERR_BUF_SIZE = 512
 _FEED_CHUNK_MS = 100
 
@@ -194,9 +196,59 @@ def _inflectionToRange(inflection: int) -> float:
 	return clamped / 50.0
 
 
+def _packPieces(pieces: list[str], maxChars: int) -> list[str]:
+	packed: list[str] = []
+	current = ""
+	for piece in pieces:
+		if not piece:
+			continue
+		if not current:
+			current = piece
+		elif len(current) + len(piece) <= maxChars:
+			current += piece
+		else:
+			stripped = current.strip()
+			if stripped:
+				packed.append(stripped)
+			current = piece
+	if current.strip():
+		packed.append(current.strip())
+	return packed
+
+
+def _splitLongChunk(text: str, maxChars: int = _MAX_CHUNK_CHARS) -> list[str]:
+	text = text.strip()
+	if not text:
+		return []
+	if len(text) <= maxChars:
+		return [text]
+
+	# First split at clause punctuation and pack back up to maxChars.
+	clauses = _packPieces(_CLAUSE_SPLIT_RE.split(text), maxChars)
+	out: list[str] = []
+	for clause in clauses:
+		if len(clause) <= maxChars:
+			out.append(clause)
+			continue
+		# Next try whitespace boundaries (for long English/UI strings).
+		wsParts = _packPieces(re.split(r"(\s+)", clause), maxChars)
+		for part in wsParts:
+			if len(part) <= maxChars:
+				out.append(part)
+			else:
+				# Final fallback: hard character slices.
+				for i in range(0, len(part), maxChars):
+					sliceText = part[i : i + maxChars].strip()
+					if sliceText:
+						out.append(sliceText)
+	return out
+
+
 def _splitSentences(text: str) -> list[str]:
-	parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(text) if p and p.strip()]
-	return parts if parts else ([text.strip()] if text.strip() else [])
+	out: list[str] = []
+	for part in _SENTENCE_SPLIT_RE.split(text):
+		out.extend(_splitLongChunk(part))
+	return out
 
 
 class SynthDriver(BaseSynthDriver):
