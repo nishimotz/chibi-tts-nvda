@@ -26,7 +26,7 @@ Everything runs locally and offline inside a single **~9.4 MiB `.nvda-addon`** (
 
 ## Prerequisites
 
-- Windows x64 (NVDA 2026.3+ 64-bit; tested on NVDA 2026.3.3jp AMD64)
+- Windows x64 (NVDA 2026.1+ 64-bit; tested on NVDA 2026.3.3jp AMD64)
 - Rust toolchain (`x86_64-pc-windows-msvc`, tested with `rustc 1.101.0` / `cargo 1.101.0`)
 - Python 3.11+ (stdlib only)
 
@@ -56,19 +56,20 @@ python build_addon.py
 
 Note: During development, `CHIBI_TTS_MODEL_DIR` can override the model directory.
 
-## Current Package Size (`int4`)
+## Current Package Size (`int4`, signed DLL)
 
 | File | Uncompressed | Compressed (`.nvda-addon`) |
 | --- | ---: | ---: |
-| `manifest.ini` | 354 B | 231 B |
-| `synthDrivers/chibiTts.py` | 9,834 B | 3,037 B |
-| `synthDrivers/chibiTtsLib/chibi_tts_capi.dll` | ~589 KB | ~256 KB |
+| `manifest.ini` | 350 B | 225 B |
+| `LICENSE` + `NOTICE` | ~12 KB | ~4 KB |
+| `synthDrivers/chibiTts.py` | ~15 KB | ~5 KB |
+| `synthDrivers/chibiTtsLib/chibi_tts_capi.dll` (signed) | 643,192 B | ~284 KB |
 | `synthDrivers/chibiTtsLib/models/chibi-tts-int4.gguf` | 3,100,096 B | ~3.01 MB |
 | `synthDrivers/chibiTtsLib/models/chibi-yomi-int4.gguf` | 6,764,960 B | ~6.48 MB |
 | `synthDrivers/chibiTtsLib/models/words.tsv` | 193,974 B | ~65 KB |
-| **Total** | **~10.16 MiB** | **~9.36 MiB** |
+| **Total** | **~10.7 MiB** | **~9.39 MiB** |
 
-Model initialization takes ~36–43 ms (24 kHz output, voices: `yamato`, `mio`).
+Model initialization (including per-voice pitch anchor calibration) takes ~350–620 ms (24 kHz output, voices: `yamato`, `mio`).
 
 ## Known Limitations
 
@@ -81,7 +82,9 @@ Model initialization takes ~36–43 ms (24 kHz output, voices: `yamato`, `mio`).
 
 - [x] Profile `chibi-yomi` vs `chibi-tts` time breakdown on Windows x86_64
 - [x] Add bit-exact runtime-dispatched x86_64 SIMD patch (`native/patches/chibi-runtime-x86_64-simd.patch`)
-- [ ] Upstream x86_64 SIMD support to `simulacra-inc/chibi-runtime`
+- [x] Open upstream discussion for x86_64 SIMD support ([simulacra-inc/chibi-runtime#14](https://github.com/simulacra-inc/chibi-runtime/issues/14))
+- [x] Pitch-preserving Sonic speech rate, per-voice pitch anchor, silence trimming, long-text pre-chunking, and `100 ms` chunked `WavePlayer.feed()`
+- [ ] Upstream PR to `simulacra-inc/chibi-runtime` if accepted
 - [ ] Improve single-character, symbol, and English mixed-text handling
 - [ ] Evaluate optional `libkuraji` (OpenJTalk/MeCab) frontend feeding `layer1`
 - [ ] Add GitHub Actions workflow for reproducible `.nvda-addon` builds
@@ -92,7 +95,8 @@ Authenticode code signing for the release binary (`synthDrivers/chibiTtsLib/chib
 
 ## License & Credits
 
-- This repository's code is licensed under the **Apache License 2.0** (see [LICENSE](LICENSE)).
+- The native C ABI wrapper (`native/chibi_tts_capi/`) and models are licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+- `addon/synthDrivers/chibiTts.py` integrates with NVDA (`GPL-2.0-or-later`) and is licensed under **GPL-3.0-or-later** for compatibility with Apache-2.0 native components and model weights.
 - Built on top of:
   - [simulacra-inc/chibi-runtime](https://github.com/simulacra-inc/chibi-runtime) (Apache-2.0)
   - [simulacra-inc/chibi-tts](https://github.com/simulacra-inc/chibi-tts) (Apache-2.0)

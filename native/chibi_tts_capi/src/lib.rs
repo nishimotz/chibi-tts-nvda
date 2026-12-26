@@ -3,10 +3,12 @@
 //! Includes line-for-line ports of `js/frontend.js` (`devoice-v2`, `modelInput`,
 //! `finished`, `sentences`, `shorter`) and `js/tts.mjs` (`limitPeak`).
 
+use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::raw::{c_char, c_int};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 mod sonic;
@@ -76,13 +78,8 @@ fn is_decimal_point(chars: &[char], i: usize) -> bool {
     chars[i] == '．'
         && i > 0
         && i + 1 < chars.len()
-        && chars[i - 1].is_ascii_digit()
-        && chars[i + 1].is_ascii_digit()
-        || (chars[i] == '．'
-            && i > 0
-            && i + 1 < chars.len()
-            && chars[i - 1].is_numeric()
-            && chars[i + 1].is_numeric())
+        && chars[i - 1].is_numeric()
+        && chars[i + 1].is_numeric()
 }
 
 /// Port of `js/frontend.js`'s `finished(text)`.
@@ -329,9 +326,52 @@ struct PreparedUtterance {
     tokens: String,
 }
 
+/// Heap allocation aligned to 16 bytes that is freed when dropped.
+/// Held inside `ChibiTtsHandle` *after* `tts` and `yomi` so the models are always
+/// dropped before their backing GGUF bytes.
+struct OwnedAlignedBytes {
+    ptr: *mut u8,
+    layout: Layout,
+    len: usize,
+}
+
+impl OwnedAlignedBytes {
+    fn from_slice(src: &[u8]) -> Result<Self, String> {
+        let len = src.len();
+        let layout = Layout::from_size_align(len.max(1), 16).map_err(|e| e.to_string())?;
+        let ptr = unsafe { alloc(layout) };
+        if ptr.is_null() {
+            return Err("out of memory".into());
+        }
+        if len > 0 {
+            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), ptr, len) };
+        }
+        Ok(Self { ptr, layout, len })
+    }
+
+    /// Borrow as `'static` slice for `chibi_core::gguf::read`.
+    /// Safety: caller must ensure the owning `OwnedAlignedBytes` outlives all models
+    /// borrowing from it (guaranteed by struct field drop order in `ChibiTtsHandle`).
+    unsafe fn as_static_slice(&self) -> &'static [u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for OwnedAlignedBytes {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { dealloc(self.ptr, self.layout) };
+        }
+    }
+}
+
 pub struct ChibiTtsHandle {
+    // Field drop order matters: `tts` and `yomi` borrow from `_tts_bytes` / `_yomi_bytes`,
+    // so they MUST be declared before the backing buffers.
     tts: TtsModel<'static>,
     yomi: YomiModel<'static>,
+    _tts_bytes: OwnedAlignedBytes,
+    _yomi_bytes: OwnedAlignedBytes,
     words: Words,
     symbol_ids: HashMap<String, usize>,
     phones: HashSet<String>,
@@ -493,10 +533,22 @@ unsafe fn write_err(msg: &str, out_err: *mut c_char, out_err_len: usize) {
     }
 }
 
-fn load_gguf(path: &str) -> Result<chibi_core::gguf::Gguf<'static>, String> {
+fn load_gguf(path: &str) -> Result<(OwnedAlignedBytes, chibi_core::gguf::Gguf<'static>), String> {
     let raw = fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?;
-    let bytes = chibi_core::memory::leak_aligned(&raw);
-    chibi_core::gguf::read(bytes).map_err(|e| format!("failed to parse GGUF {path}: {e}"))
+    let buf = OwnedAlignedBytes::from_slice(&raw)?;
+    let gguf = chibi_core::gguf::read(unsafe { buf.as_static_slice() })
+        .map_err(|e| format!("failed to parse GGUF {path}: {e}"))?;
+    Ok((buf, gguf))
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("panic: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("panic: {s}")
+    } else {
+        "panic: unknown error".into()
+    }
 }
 
 /// Create a synthesizer handle loading the chibi-tts and chibi-yomi GGUF models
@@ -509,12 +561,12 @@ pub unsafe extern "C" fn chibi_tts_create(
     out_err: *mut c_char,
     out_err_len: usize,
 ) -> *mut ChibiTtsHandle {
-    let result = (|| -> Result<ChibiTtsHandle, String> {
+    let caught = catch_unwind(AssertUnwindSafe(|| -> Result<ChibiTtsHandle, String> {
         let tts_path = unsafe { read_c_str(tts_gguf_path, "tts_gguf_path") }?;
         let yomi_path = unsafe { read_c_str(yomi_gguf_path, "yomi_gguf_path") }?;
 
-        let tts_gguf = load_gguf(tts_path)?;
-        let yomi_gguf = load_gguf(yomi_path)?;
+        let (tts_bytes, tts_gguf) = load_gguf(tts_path)?;
+        let (yomi_bytes, yomi_gguf) = load_gguf(yomi_path)?;
 
         let tts = TtsModel::new(&tts_gguf)?;
         let yomi = YomiModel::new(&yomi_gguf)?;
@@ -542,6 +594,8 @@ pub unsafe extern "C" fn chibi_tts_create(
         let mut handle = ChibiTtsHandle {
             tts,
             yomi,
+            _tts_bytes: tts_bytes,
+            _yomi_bytes: yomi_bytes,
             words,
             symbol_ids,
             phones,
@@ -551,7 +605,12 @@ pub unsafe extern "C" fn chibi_tts_create(
         handle.voice_anchors = handle.calibrate_voice_anchors();
 
         Ok(handle)
-    })();
+    }));
+
+    let result = match caught {
+        Ok(res) => res,
+        Err(payload) => Err(panic_message(payload)),
+    };
 
     match result {
         Ok(handle) => Box::into_raw(Box::new(handle)),
@@ -565,27 +624,35 @@ pub unsafe extern "C" fn chibi_tts_create(
 /// Destroy a handle created by `chibi_tts_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chibi_tts_destroy(handle: *mut ChibiTtsHandle) {
-    if !handle.is_null() {
-        unsafe { drop(Box::from_raw(handle)) };
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            unsafe { drop(Box::from_raw(handle)) };
+        }
+    }));
 }
 
 /// Return the output sample rate in Hz (typically 24000).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chibi_tts_sample_rate(handle: *const ChibiTtsHandle) -> u32 {
-    if handle.is_null() {
-        return 0;
-    }
-    unsafe { (*handle).tts.config.sample_rate as u32 }
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0;
+        }
+        unsafe { (*handle).tts.config.sample_rate as u32 }
+    }))
+    .unwrap_or(0)
 }
 
 /// Return the number of voices bundled in the chibi-tts model.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chibi_tts_voice_count(handle: *const ChibiTtsHandle) -> u32 {
-    if handle.is_null() {
-        return 0;
-    }
-    unsafe { (*handle).tts.voices() as u32 }
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0;
+        }
+        unsafe { (*handle).tts.voices() as u32 }
+    }))
+    .unwrap_or(0)
 }
 
 /// Return the calibrated fixed pitch anchor in Hz for `index`, or 0.0 on invalid handle/index.
@@ -594,14 +661,17 @@ pub unsafe extern "C" fn chibi_tts_voice_anchor_hz(
     handle: *const ChibiTtsHandle,
     index: u32,
 ) -> f32 {
-    if handle.is_null() {
-        return 0.0;
-    }
-    let h = unsafe { &*handle };
-    let Some(&anchor) = h.voice_anchors.get(index as usize) else {
-        return 0.0;
-    };
-    h.tts.config.pitch_reference * anchor.exp()
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0.0;
+        }
+        let h = unsafe { &*handle };
+        let Some(&anchor) = h.voice_anchors.get(index as usize) else {
+            return 0.0;
+        };
+        h.tts.config.pitch_reference * anchor.exp()
+    }))
+    .unwrap_or(0.0)
 }
 
 /// Write the UTF-8 voice name for `index` into `out_buf` (null-terminated).
@@ -613,22 +683,25 @@ pub unsafe extern "C" fn chibi_tts_voice_name(
     out_buf: *mut c_char,
     out_buf_len: usize,
 ) -> usize {
-    if handle.is_null() {
-        return 0;
-    }
-    let h = unsafe { &*handle };
-    let Some(name) = h.tts.config.voices.get(index as usize) else {
-        return 0;
-    };
-    let bytes = name.as_bytes();
-    if !out_buf.is_null() && out_buf_len > 0 {
-        let n = bytes.len().min(out_buf_len - 1);
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
-            *out_buf.add(n) = 0;
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0;
         }
-    }
-    bytes.len()
+        let h = unsafe { &*handle };
+        let Some(name) = h.tts.config.voices.get(index as usize) else {
+            return 0;
+        };
+        let bytes = name.as_bytes();
+        if !out_buf.is_null() && out_buf_len > 0 {
+            let n = bytes.len().min(out_buf_len - 1);
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
+                *out_buf.add(n) = 0;
+            }
+        }
+        bytes.len()
+    }))
+    .unwrap_or(0)
 }
 
 /// Add or replace a word reading in the loaded dictionary.
@@ -641,16 +714,19 @@ pub unsafe extern "C" fn chibi_tts_add_word(
     out_err: *mut c_char,
     out_err_len: usize,
 ) -> c_int {
-    if handle.is_null() {
-        unsafe { write_err("handle is null", out_err, out_err_len) };
-        return -1;
-    }
-    let result = (|| -> Result<(), String> {
+    let caught = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if handle.is_null() {
+            return Err("handle is null".into());
+        }
         let word = unsafe { read_c_str(word_utf8, "word_utf8") }?;
         let reading = unsafe { read_c_str(reading_utf8, "reading_utf8") }?;
         let h = unsafe { &mut *handle };
         h.words.add(word, reading)
-    })();
+    }));
+    let result = match caught {
+        Ok(res) => res,
+        Err(payload) => Err(panic_message(payload)),
+    };
     match result {
         Ok(()) => 0,
         Err(msg) => {
@@ -687,7 +763,7 @@ pub unsafe extern "C" fn chibi_tts_synthesize_i16(
         *out_samples = 0;
     }
 
-    let result = (|| -> Result<Vec<i16>, String> {
+    let caught = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<i16>, String> {
         let text = unsafe { read_c_str(text_utf8, "text_utf8") }?;
         if text.trim().is_empty() {
             return Ok(Vec::new());
@@ -736,7 +812,12 @@ pub unsafe extern "C" fn chibi_tts_synthesize_i16(
             .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
             .collect();
         Ok(pcm)
-    })();
+    }));
+
+    let result = match caught {
+        Ok(res) => res,
+        Err(payload) => Err(panic_message(payload)),
+    };
 
     match result {
         Ok(mut pcm) => {
@@ -771,11 +852,10 @@ pub unsafe extern "C" fn chibi_tts_debug_phonemes(
     out_err: *mut c_char,
     out_err_len: usize,
 ) -> *mut c_char {
-    if handle.is_null() {
-        unsafe { write_err("handle is null", out_err, out_err_len) };
-        return ptr::null_mut();
-    }
-    let result = (|| -> Result<CString, String> {
+    let caught = catch_unwind(AssertUnwindSafe(|| -> Result<CString, String> {
+        if handle.is_null() {
+            return Err("handle is null".into());
+        }
         let text = unsafe { read_c_str(text_utf8, "text_utf8") }?;
         let h = unsafe { &*handle };
         let pitch_chars = ["", "L", "H", "F"];
@@ -790,7 +870,11 @@ pub unsafe extern "C" fn chibi_tts_debug_phonemes(
             lines.push(format!("tokens: {}\nphonemes: {}", utt.tokens, syms.join(" ")));
         }
         CString::new(lines.join("\n---\n")).map_err(|e| e.to_string())
-    })();
+    }));
+    let result = match caught {
+        Ok(res) => res,
+        Err(payload) => Err(panic_message(payload)),
+    };
     match result {
         Ok(s) => s.into_raw(),
         Err(msg) => {
@@ -803,17 +887,21 @@ pub unsafe extern "C" fn chibi_tts_debug_phonemes(
 /// Free a string returned by `chibi_tts_debug_phonemes`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chibi_tts_free_string(ptr_str: *mut c_char) {
-    if !ptr_str.is_null() {
-        unsafe { drop(CString::from_raw(ptr_str)) };
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr_str.is_null() {
+            unsafe { drop(CString::from_raw(ptr_str)) };
+        }
+    }));
 }
 
 /// Free a PCM buffer returned by `chibi_tts_synthesize_i16`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chibi_tts_free_i16(ptr_pcm: *mut i16, len: usize) {
-    if !ptr_pcm.is_null() && len > 0 {
-        unsafe { drop(Vec::from_raw_parts(ptr_pcm, len, len)) };
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr_pcm.is_null() && len > 0 {
+            unsafe { drop(Vec::from_raw_parts(ptr_pcm, len, len)) };
+        }
+    }));
 }
 
 #[cfg(test)]

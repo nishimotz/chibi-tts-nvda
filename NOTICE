@@ -1,0 +1,22 @@
+chibi-tts-nvda
+Copyright (C) 2026 Takuya Nishimoto / nvdajp
+
+The NVDA add-on glue (addon/synthDrivers/chibiTts.py) interacts with NVDA
+(GPL-2.0-or-later) and is provided under GPL-3.0-or-later for compatibility
+with Apache-2.0 native components and model weights.
+
+The native C ABI wrapper (native/chibi_tts_capi/) and bundled third-party
+components are licensed under the Apache License, Version 2.0 (see LICENSE):
+
+- simulacra-inc/chibi-runtime (Apache-2.0)
+  https://github.com/simulacra-inc/chibi-runtime
+  Modified with runtime-dispatched x86_64 SIMD kernels and fixed pitch anchor support.
+- simulacra-inc/chibi-tts (Apache-2.0)
+  https://github.com/simulacra-inc/chibi-tts
+- simulacra-inc/chibi-yomi (Apache-2.0)
+  https://github.com/simulacra-inc/chibi-yomi
+- waywardgeek/sonic (Apache-2.0, ported to Rust in native/chibi_tts_capi/src/sonic.rs)
+  https://github.com/waywardgeek/sonic
+
+Authenticode code signing for release binaries of chibi_tts_capi.dll is
+provided by Shuaruta Inc.

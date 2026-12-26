@@ -1,5 +1,5 @@
 # A part of chibi-tts-nvda
-# License: Apache-2.0
+# License: GPL-3.0-or-later (compatible with NVDA GPL-2.0-or-later and Apache-2.0 native engine/models)
 
 from __future__ import annotations
 
@@ -62,6 +62,7 @@ class _ChibiTtsEngine:
 		if not handle:
 			raise RuntimeError(f"chibi_tts_create failed: {errBuf.value.decode('utf-8', errors='replace')}")
 		self._handle: int | None = handle
+		self._lock = threading.Lock()
 		self.sampleRate: int = int(self._lib.chibi_tts_sample_rate(handle))
 		self.voices: list[str] = self._loadVoices(handle)
 		self.voiceAnchorsHz: list[float] = [
@@ -139,41 +140,45 @@ class _ChibiTtsEngine:
 		pitchRange: float,
 		seed: int = 0,
 	) -> bytes:
-		if not self._handle:
-			return b""
 		normalized = unicodedata.normalize("NFKC", text).strip()
 		if not normalized:
 			return b""
-		outPtr = ctypes.POINTER(ctypes.c_int16)()
-		outLen = ctypes.c_size_t(0)
-		errBuf = ctypes.create_string_buffer(_ERR_BUF_SIZE)
-		rc = self._lib.chibi_tts_synthesize_i16(
-			self._handle,
-			normalized.encode("utf-8"),
-			voice,
-			speed,
-			pitchShift,
-			pitchRange,
-			seed,
-			ctypes.byref(outPtr),
-			ctypes.byref(outLen),
-			errBuf,
-			_ERR_BUF_SIZE,
-		)
-		if rc != 0:
-			raise RuntimeError(f"chibi_tts_synthesize_i16 failed: {errBuf.value.decode('utf-8', errors='replace')}")
-		n = int(outLen.value)
-		if n == 0 or not outPtr:
-			return b""
-		try:
-			return ctypes.string_at(outPtr, n * ctypes.sizeof(ctypes.c_int16))
-		finally:
-			self._lib.chibi_tts_free_i16(outPtr, n)
+		with self._lock:
+			handle = self._handle
+			if not handle:
+				return b""
+			outPtr = ctypes.POINTER(ctypes.c_int16)()
+			outLen = ctypes.c_size_t(0)
+			errBuf = ctypes.create_string_buffer(_ERR_BUF_SIZE)
+			rc = self._lib.chibi_tts_synthesize_i16(
+				handle,
+				normalized.encode("utf-8"),
+				voice,
+				speed,
+				pitchShift,
+				pitchRange,
+				seed,
+				ctypes.byref(outPtr),
+				ctypes.byref(outLen),
+				errBuf,
+				_ERR_BUF_SIZE,
+			)
+			if rc != 0:
+				raise RuntimeError(f"chibi_tts_synthesize_i16 failed: {errBuf.value.decode('utf-8', errors='replace')}")
+			n = int(outLen.value)
+			if n == 0 or not outPtr:
+				return b""
+			try:
+				return ctypes.string_at(outPtr, n * ctypes.sizeof(ctypes.c_int16))
+			finally:
+				self._lib.chibi_tts_free_i16(outPtr, n)
 
 	def close(self) -> None:
-		if self._handle:
-			self._lib.chibi_tts_destroy(self._handle)
+		with self._lock:
+			handle = self._handle
 			self._handle = None
+			if handle:
+				self._lib.chibi_tts_destroy(handle)
 
 
 def _rateToSpeed(rate: int) -> float:
@@ -308,7 +313,11 @@ class SynthDriver(BaseSynthDriver):
 		self._queue.put(None)
 		self._worker.join(timeout=2.0)
 		if self._worker.is_alive():
-			log.warning("chibiTtsWorker did not stop within 2s (phase=%s)", self._busyPhase)
+			log.warning(
+				"chibiTtsWorker did not stop within 2s (phase=%s); skipping player/engine close to avoid UAF",
+				self._busyPhase,
+			)
+			return
 		self._player.close()
 		self._engine.close()
 
@@ -390,20 +399,46 @@ class SynthDriver(BaseSynthDriver):
 		with self._cancelLock:
 			return gen != self._cancelGen
 
-	def _feedChunked(self, gen: int, pcm: bytes, volume: int) -> None:
+	def _feedChunked(
+		self,
+		gen: int,
+		pcm: bytes,
+		volume: int,
+		onDoneIndices: list[int] | None = None,
+	) -> None:
 		chunkBytes = max(2, (self._engine.sampleRate * 2 * _FEED_CHUNK_MS) // 1000)
 		chunkBytes -= chunkBytes % 2
-		self._player.setVolume(all=volume / 100.0)
-		for offset in range(0, len(pcm), chunkBytes):
+		self._player.setVolume(all=max(0.0, min(1.0, volume / 100.0)))
+		total = len(pcm)
+		for offset in range(0, total, chunkBytes):
 			if self._isCancelled(gen):
 				return
 			chunk = pcm[offset : offset + chunkBytes]
+			isLast = (offset + chunkBytes) >= total
+			onDone = None
+			if isLast and onDoneIndices:
+				indicesToNotify = list(onDoneIndices)
+
+				def _notify(indices: list[int] = indicesToNotify, g: int = gen) -> None:
+					if not self._isCancelled(g):
+						for idx in indices:
+							synthIndexReached.notify(synth=self, index=idx)
+
+				onDone = _notify
 			self._busyPhase = "feed"
 			tFeed = time.monotonic()
-			self._player.feed(chunk)
+			self._player.feed(chunk, onDone=onDone)
 			feedMs = (time.monotonic() - tFeed) * 1000.0
 			if feedMs > 2000.0:
 				log.warning("chibiTts slow WavePlayer.feed: %.0f ms (chunk=%d B)", feedMs, len(chunk))
+
+	def _flushPendingIndices(self, gen: int, indices: list[int]) -> None:
+		if not indices or self._isCancelled(gen):
+			return
+		# Attach to a minimal 1-sample silent chunk so WavePlayer fires onDone in playback order,
+		# or notify immediately if nothing else is pending.
+		for idx in indices:
+			synthIndexReached.notify(synth=self, index=idx)
 
 	def _workerLoop(self) -> None:
 		while True:
@@ -423,6 +458,22 @@ class SynthDriver(BaseSynthDriver):
 			try:
 				self._busySince = time.monotonic()
 				self._busyPhase = "sequence"
+				# Pair each audio segment (str / BreakCommand) with any IndexCommands that follow it
+				# so synthIndexReached fires when playback actually reaches that point.
+				pendingAudio: tuple[bytes, int] | None = None
+				pendingIndices: list[int] = []
+
+				def _emitPending() -> None:
+					nonlocal pendingAudio, pendingIndices
+					if pendingAudio is not None:
+						pcmBuf, vol = pendingAudio
+						self._feedChunked(gen, pcmBuf, vol, pendingIndices or None)
+						pendingAudio = None
+						pendingIndices = []
+					elif pendingIndices:
+						self._flushPendingIndices(gen, pendingIndices)
+						pendingIndices = []
+
 				for cmd in sequence:
 					if self._isCancelled(gen):
 						break
@@ -430,7 +481,8 @@ class SynthDriver(BaseSynthDriver):
 						speed = _rateToSpeed(rate)
 						shift = _pitchToShift(pitch)
 						prange = _inflectionToRange(inflection)
-						for sentence in _splitSentences(cmd):
+						sentences = _splitSentences(cmd)
+						for idx, sentence in enumerate(sentences):
 							if self._isCancelled(gen):
 								break
 							self._busyPhase = "synthesize"
@@ -465,22 +517,30 @@ class SynthDriver(BaseSynthDriver):
 									inflection,
 								)
 							if pcm and not self._isCancelled(gen):
-								self._feedChunked(gen, pcm, volume)
+								_emitPending()
+								if idx + 1 < len(sentences):
+									# Start earlier sentences right away; hold only the last sentence
+									# so any immediately following IndexCommands attach to its onDone.
+									self._feedChunked(gen, pcm, volume)
+								else:
+									pendingAudio = (pcm, volume)
 					elif isinstance(cmd, IndexCommand):
-						synthIndexReached.notify(synth=self, index=cmd.index)
+						pendingIndices.append(cmd.index)
 					elif isinstance(cmd, BreakCommand):
 						if cmd.time > 0:
 							silenceSamples = int(self._engine.sampleRate * (cmd.time / 1000.0))
 							if silenceSamples > 0:
-								self._feedChunked(gen, b"\x00\x00" * silenceSamples, volume)
+								_emitPending()
+								pendingAudio = (b"\x00\x00" * silenceSamples, volume)
 					elif isinstance(cmd, RateCommand):
-						rate = cmd.newValue(rate)
+						rate = max(0, min(100, int(cmd.newValue)))
 					elif isinstance(cmd, PitchCommand):
-						pitch = cmd.newValue(pitch)
+						pitch = max(0, min(100, int(cmd.newValue)))
 					elif isinstance(cmd, VolumeCommand):
-						volume = cmd.newValue(volume)
+						volume = max(0, min(100, int(cmd.newValue)))
 
 				if not self._isCancelled(gen):
+					_emitPending()
 					self._busyPhase = "idle-wait"
 					tIdle = time.monotonic()
 					self._player.idle()

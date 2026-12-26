@@ -25,6 +25,10 @@ def main() -> None:
 		for path in sorted(ADDON_DIR.rglob("*")):
 			if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
 				zf.write(path, path.relative_to(ADDON_DIR).as_posix())
+		for meta_name in ("LICENSE", "NOTICE"):
+			meta_path = ROOT / meta_name
+			if meta_path.is_file():
+				zf.write(meta_path, meta_name)
 	print(f"Created {out_path}")
 
 
