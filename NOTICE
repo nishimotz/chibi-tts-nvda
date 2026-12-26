@@ -1,5 +1,5 @@
 chibi-tts-nvda
-Copyright (C) 2026 Takuya Nishimoto / nvdajp
+Copyright (C) 2026 Takuya Nishimoto (Shuaruta Inc.)
 
 The NVDA add-on glue (addon/synthDrivers/chibiTts.py) interacts with NVDA
 (GPL-2.0-or-later) and is provided under GPL-3.0-or-later for compatibility
