@@ -9,6 +9,8 @@ use std::fs;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
 
+mod sonic;
+
 use chibi_tts::model::{Model as TtsModel, Options as TtsOptions};
 use chibi_yomi::layer1::layer1;
 use chibi_yomi::model::Model as YomiModel;
@@ -566,7 +568,8 @@ pub unsafe extern "C" fn chibi_tts_add_word(
 }
 
 /// Synthesize NFKC-normalized Japanese text (automatically split into sentences,
-/// devoiced with `devoice-v2`, and peak-limited to 0.99) into signed 16-bit mono PCM.
+/// devoiced with `devoice-v2`, time-stretched with Sonic to preserve phoneme durations
+/// and pitch at high speeds, and peak-limited to 0.99) into signed 16-bit mono PCM.
 /// Caller must free `*out_pcm` using `chibi_tts_free_i16(*out_pcm, *out_samples)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chibi_tts_synthesize_i16(
@@ -601,19 +604,27 @@ pub unsafe extern "C" fn chibi_tts_synthesize_i16(
         if utterances.is_empty() {
             return Ok(Vec::new());
         }
+        // Always synthesize at 1.0x inside chibi-tts so consonants never collapse to 1 frame;
+        // apply pitch-preserving Sonic time-stretching afterward for any speed != 1.0.
         let opts = TtsOptions {
             voice: voice as usize,
-            speed,
+            speed: 1.0,
             pitch_shift,
             pitch_range,
             seed,
         };
+        let sample_rate = h.tts.config.sample_rate as u32;
+        let clamped_speed = speed.clamp(0.25, 6.0);
         let mut audio: Vec<f32> = Vec::new();
         for utt in utterances {
             let out = h
                 .tts
                 .synthesize::<String>(&utt.ids, &utt.stress, &opts, None, None, Ok)?;
-            audio.extend_from_slice(&out.audio);
+            if (clamped_speed - 1.0).abs() < 1e-3 {
+                audio.extend_from_slice(&out.audio);
+            } else {
+                audio.extend_from_slice(&sonic::change_speed(&out.audio, sample_rate, clamped_speed));
+            }
         }
         limit_peak(&mut audio);
         let pcm: Vec<i16> = audio

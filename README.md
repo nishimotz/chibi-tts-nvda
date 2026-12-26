@@ -10,7 +10,8 @@ Everything runs locally and offline inside a single **~9.4 MiB `.nvda-addon`** (
 
 - `native/chibi_tts_capi/` — Minimal Rust `cdylib` C ABI wrapper exposing `chibi_tts_create`, `chibi_tts_destroy`, `chibi_tts_sample_rate`, `chibi_tts_voice_count`, `chibi_tts_voice_name`, `chibi_tts_add_word`, `chibi_tts_synthesize_i16`, `chibi_tts_debug_phonemes`, `chibi_tts_free_i16`, and `chibi_tts_free_string`.
   - Ports `js/frontend.js` (`devoice-v2`, `modelInput`, `finished`, `sentences`, `shorter`) and `js/tts.mjs` (`limitPeak` at `0.99`) from `chibi-runtime`.
-  - Includes `examples/profile.rs` for `chibi-yomi` vs `chibi-tts` latency breakdown.
+  - Includes `src/sonic.rs`, a zero-dependency pure-Rust port of Bill Cox's [Sonic Library](https://github.com/waywardgeek/sonic) (Apache-2.0). Synthesis runs at `speed = 1.0` inside `chibi-tts` so consonants never collapse to 1 frame, then applies pitch-preserving Sonic time stretching for any requested speed (`0.25x–6.0x`).
+  - Includes `examples/profile.rs` (`chibi-yomi` vs `chibi-tts` latency breakdown) and `examples/check_speed.rs` (phoneme duration collapse diagnostics).
 - `native/patches/chibi-runtime-x86_64-simd.patch` — Runtime-dispatched, bit-exact x86_64 SIMD patch for `chibi-core` (`SSSE3`/`SSE4.1` `Q4_1` dot product, `SSE2` input rounding & `layer_norm`, `AVX2` `linear` & `gelu`).
 - `addon/manifest.ini` — NVDA add-on manifest (`minimumNVDAVersion = 2025.1`, `lastTestedNVDAVersion = 2026.3`).
 - `addon/synthDrivers/chibiTts.py` — NVDA `SynthDriver` using `ctypes`, `nvwave.WavePlayer`, background worker thread, generation-counter `cancel()`, and `IndexCommand` / `BreakCommand` / `RateCommand` / `PitchCommand` / `VolumeCommand`.
@@ -88,4 +89,5 @@ Model initialization takes ~36–43 ms (24 kHz output, voices: `yamato`, `mio`).
   - [simulacra-inc/chibi-runtime](https://github.com/simulacra-inc/chibi-runtime) (Apache-2.0)
   - [simulacra-inc/chibi-tts](https://github.com/simulacra-inc/chibi-tts) (Apache-2.0)
   - [simulacra-inc/chibi-yomi](https://github.com/simulacra-inc/chibi-yomi) (Apache-2.0)
+  - [waywardgeek/sonic](https://github.com/waywardgeek/sonic) (Apache-2.0, ported to Rust in `native/chibi_tts_capi/src/sonic.rs`)
 - Note on NVDA compatibility: NVDA itself is licensed under GPLv2+. If redistributing compiled binaries together with NVDA, review Apache-2.0 / GPLv3 licensing obligations.
