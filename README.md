@@ -4,7 +4,7 @@ Experimental independent NVDA speech synthesizer add-on powered by [chibi-runtim
 
 Everything runs locally and offline inside a single **~9.4 MiB `.nvda-addon`** (DLL + int4 models + English word dictionary) with no PyTorch or ONNX Runtime dependency.
 
-> **Status**: Early experimental prototype (`0.1.0-dev`). Suitable for source sharing, evaluation, and feedback — **not yet recommended as a daily-driver replacement for end users**.
+> **Status**: Experimental prototype (`0.1.0`). Suitable for evaluation, feedback, and testing — **not yet recommended as a daily-driver replacement for end users**.
 
 ## Layout
 
@@ -14,10 +14,10 @@ Everything runs locally and offline inside a single **~9.4 MiB `.nvda-addon`** (
   - Calibrates a fixed per-voice log-F0 anchor at load time (`yamato`: ~160.2 Hz, `mio`: ~430.1 Hz) so lowering `inflection` flattens all utterances toward the same voice-specific pitch.
   - Includes `src/sonic.rs`, a zero-dependency pure-Rust port of Bill Cox's [Sonic Library](https://github.com/waywardgeek/sonic) (Apache-2.0). Synthesis runs at `speed = 1.0` inside `chibi-tts` so consonants never collapse to 1 frame, then applies pitch-preserving Sonic time stretching for any requested speed (`0.25x–6.0x`).
   - Includes `examples/profile.rs` (`chibi-yomi` vs `chibi-tts` latency breakdown) and `examples/check_speed.rs` (phoneme duration collapse diagnostics).
-- `native/patches/chibi-runtime-x86_64-simd.patch` — Runtime-dispatched, bit-exact x86_64 SIMD patch for `chibi-core` (`SSSE3`/`SSE4.1` `Q4_1` dot product, `SSE2` input rounding & `layer_norm`, `AVX2` `linear` & `gelu`).
+- `native/patches/chibi-runtime-x86_64-simd.patch` — Runtime-dispatched, bit-exact x86_64 SIMD patch for `chibi-core` (`SSSE3`/`SSE4.1` `Q4_1` dot product, `SSE2` input rounding & `layer_norm`, `AVX2` `linear` & `gelu`). Proposed upstream in [simulacra-inc/chibi-runtime#14](https://github.com/simulacra-inc/chibi-runtime/issues/14).
 - `native/patches/chibi-runtime-pitch-anchor.patch` — Adds `Model::synthesize_with_anchor` to `crates/tts/src/model.rs` for fixed per-voice `pitch_range` anchoring.
 - `addon/manifest.ini` — NVDA add-on manifest (`minimumNVDAVersion = 2025.1`, `lastTestedNVDAVersion = 2026.3`).
-- `addon/synthDrivers/chibiTts.py` — NVDA `SynthDriver` using `ctypes`, `nvwave.WavePlayer`, background worker thread, generation-counter `cancel()`, and `IndexCommand` / `BreakCommand` / `RateCommand` / `PitchCommand` / `VolumeCommand`.
+- `addon/synthDrivers/chibiTts.py` — NVDA `SynthDriver` using `ctypes`, `nvwave.WavePlayer` (`100 ms` chunked feeding), long-text pre-chunking (max `70` chars), background worker thread, generation-counter `cancel()`, diagnostic logging, and `IndexCommand` / `BreakCommand` / `RateCommand` / `PitchCommand` / `VolumeCommand`.
 - `addon/synthDrivers/chibiTtsLib/` — Build output directory for `chibi_tts_capi.dll` and `models/` (gitignored).
 - `vendor/chibi-runtime/` — Git submodule pinned to `simulacra-inc/chibi-runtime`.
 - `download_models.py` — Downloads and SHA-256-verifies `chibi-tts`, `chibi-yomi`, and `words.tsv` using the pinned revisions in `vendor/chibi-runtime/js/catalog.mjs`.
@@ -50,7 +50,7 @@ python download_models.py
 # 4. (Optional) Run latency benchmark and emit WAV samples under dist\bench\
 python bench_synth.py
 
-# 5. Package the add-on into dist\chibiTts-0.1.0-dev.nvda-addon
+# 5. Package the add-on into dist\chibiTts-0.1.0.nvda-addon
 python build_addon.py
 ```
 
@@ -85,6 +85,10 @@ Model initialization takes ~36–43 ms (24 kHz output, voices: `yamato`, `mio`).
 - [ ] Improve single-character, symbol, and English mixed-text handling
 - [ ] Evaluate optional `libkuraji` (OpenJTalk/MeCab) frontend feeding `layer1`
 - [ ] Add GitHub Actions workflow for reproducible `.nvda-addon` builds
+
+## Code Signing
+
+Authenticode code signing for the release binary (`synthDrivers/chibiTtsLib/chibi_tts_capi.dll`) is provided by **Shuaruta Inc. (株式会社シュアルタ)**.
 
 ## License & Credits
 
