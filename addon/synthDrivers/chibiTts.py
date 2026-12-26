@@ -39,6 +39,7 @@ _WORDS_TSV = _MODEL_DIR / "words.tsv"
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？\n])")
 _ERR_BUF_SIZE = 512
+_FEED_CHUNK_MS = 100
 
 
 class _ChibiTtsEngine:
@@ -308,7 +309,8 @@ class SynthDriver(BaseSynthDriver):
 		busySince = self._busySince
 		if busySince is not None:
 			elapsed = time.monotonic() - busySince
-			if elapsed > 5.0:
+			limit = 5.0 if self._busyPhase == "synthesize" else 15.0
+			if elapsed > limit:
 				log.warning(
 					"chibiTtsWorker has been busy for %.1fs in phase=%s",
 					elapsed,
@@ -335,6 +337,21 @@ class SynthDriver(BaseSynthDriver):
 	def _isCancelled(self, gen: int) -> bool:
 		with self._cancelLock:
 			return gen != self._cancelGen
+
+	def _feedChunked(self, gen: int, pcm: bytes, volume: int) -> None:
+		chunkBytes = max(2, (self._engine.sampleRate * 2 * _FEED_CHUNK_MS) // 1000)
+		chunkBytes -= chunkBytes % 2
+		self._player.setVolume(all=volume / 100.0)
+		for offset in range(0, len(pcm), chunkBytes):
+			if self._isCancelled(gen):
+				return
+			chunk = pcm[offset : offset + chunkBytes]
+			self._busyPhase = "feed"
+			tFeed = time.monotonic()
+			self._player.feed(chunk)
+			feedMs = (time.monotonic() - tFeed) * 1000.0
+			if feedMs > 2000.0:
+				log.warning("chibiTts slow WavePlayer.feed: %.0f ms (chunk=%d B)", feedMs, len(chunk))
 
 	def _workerLoop(self) -> None:
 		while True:
@@ -396,21 +413,14 @@ class SynthDriver(BaseSynthDriver):
 									inflection,
 								)
 							if pcm and not self._isCancelled(gen):
-								self._busyPhase = "feed"
-								tFeed = time.monotonic()
-								self._player.setVolume(all=volume / 100.0)
-								self._player.feed(pcm)
-								feedMs = (time.monotonic() - tFeed) * 1000.0
-								if feedMs > 2000.0:
-									log.warning("chibiTts slow WavePlayer.feed: %.0f ms (pcm=%d B)", feedMs, len(pcm))
+								self._feedChunked(gen, pcm, volume)
 					elif isinstance(cmd, IndexCommand):
 						synthIndexReached.notify(synth=self, index=cmd.index)
 					elif isinstance(cmd, BreakCommand):
 						if cmd.time > 0:
 							silenceSamples = int(self._engine.sampleRate * (cmd.time / 1000.0))
 							if silenceSamples > 0:
-								self._busyPhase = "feed-break"
-								self._player.feed(b"\x00\x00" * silenceSamples)
+								self._feedChunked(gen, b"\x00\x00" * silenceSamples, volume)
 					elif isinstance(cmd, RateCommand):
 						rate = cmd.newValue(rate)
 					elif isinstance(cmd, PitchCommand):
