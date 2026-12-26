@@ -4,7 +4,7 @@ Experimental independent NVDA speech synthesizer add-on powered by [chibi-runtim
 
 Everything runs locally and offline inside a single **~9.4 MiB `.nvda-addon`** (DLL + int4 models + English word dictionary) with no PyTorch or ONNX Runtime dependency.
 
-> **Status**: Experimental prototype (`0.1.0`). Suitable for evaluation, feedback, and testing — **not yet recommended as a daily-driver replacement for end users**.
+> **Status**: Experimental prototype (`0.1.1`). Suitable for evaluation, feedback, and testing — **not yet recommended as a daily-driver replacement for end users**.
 
 ## Layout
 
@@ -16,7 +16,7 @@ Everything runs locally and offline inside a single **~9.4 MiB `.nvda-addon`** (
   - Includes `examples/profile.rs` (`chibi-yomi` vs `chibi-tts` latency breakdown) and `examples/check_speed.rs` (phoneme duration collapse diagnostics).
 - `native/patches/chibi-runtime-x86_64-simd.patch` — Runtime-dispatched, bit-exact x86_64 SIMD patch for `chibi-core` (`SSSE3`/`SSE4.1` `Q4_1` dot product, `SSE2` input rounding & `layer_norm`, `AVX2` `linear` & `gelu`). Proposed upstream in [simulacra-inc/chibi-runtime#14](https://github.com/simulacra-inc/chibi-runtime/issues/14).
 - `native/patches/chibi-runtime-pitch-anchor.patch` — Adds `Model::synthesize_with_anchor` to `crates/tts/src/model.rs` for fixed per-voice `pitch_range` anchoring.
-- `addon/manifest.ini` — NVDA add-on manifest (`minimumNVDAVersion = 2025.1`, `lastTestedNVDAVersion = 2026.3`).
+- `addon/manifest.ini` — NVDA add-on manifest (`minimumNVDAVersion = 2026.1`, `lastTestedNVDAVersion = 2026.3`).
 - `addon/synthDrivers/chibiTts.py` — NVDA `SynthDriver` using `ctypes`, `nvwave.WavePlayer` (`100 ms` chunked feeding), long-text pre-chunking (max `70` chars), background worker thread, generation-counter `cancel()`, diagnostic logging, and `IndexCommand` / `BreakCommand` / `RateCommand` / `PitchCommand` / `VolumeCommand`.
 - `addon/synthDrivers/chibiTtsLib/` — Build output directory for `chibi_tts_capi.dll` and `models/` (gitignored).
 - `vendor/chibi-runtime/` — Git submodule pinned to `simulacra-inc/chibi-runtime`.
@@ -50,7 +50,7 @@ python download_models.py
 # 4. (Optional) Run latency benchmark and emit WAV samples under dist\bench\
 python bench_synth.py
 
-# 5. Package the add-on into dist\chibiTts-0.1.0.nvda-addon
+# 5. Package the add-on into dist\chibiTts-0.1.1.nvda-addon
 python build_addon.py
 ```
 
